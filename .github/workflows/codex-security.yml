@@ -89,7 +89,7 @@ jobs:
             printf 'reviewed_head_sha=%s\n' "$PR_HEAD"
             printf 'target=FIELD/codex-security-client-app\n'
             printf 'scope=selected path; not a full repository scan\n'
-            printf 'mode=standard\nmodel=gpt-6-sol\naccess_program=daybreak_blue\n'
+            printf 'mode=standard\nmodel=gpt-6-sol\naccess_program=standard\n'
             printf 'cli_version='
             "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" --version
           } > "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
@@ -105,7 +105,7 @@ jobs:
           "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" scan . \
             --path FIELD/codex-security-client-app \
             --auth api-key --model gpt-6-sol --effort high \
-            --cyber-access-program daybreak_blue --verbose \
+            --cyber-access-program standard --verbose \
             --output-dir "$RUNNER_TEMP/codex-security-evidence/results" --json \
             > "$RUNNER_TEMP/codex-security-evidence/scan.json" \
             2> "$RUNNER_TEMP/codex-security-evidence/scan.stderr.log"
