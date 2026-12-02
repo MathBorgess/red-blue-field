@@ -1,8 +1,8 @@
 name: Codex Security pull-request review
 
-# Operator: create the PR as a draft; set APPROVED_PR_NUMBER and
-# APPROVED_PR_HEAD_SHA to the reviewed PR and commit, then separately approve
-# marking it ready. Disable CODEX_SECURITY_ENABLED after the run terminates.
+# Operator: set APPROVED_PR_NUMBER and APPROVED_PR_HEAD_SHA to the reviewed PR
+# and commit. Keep CODEX_SECURITY_ENABLED enabled until the matching run reaches
+# a terminal state, including time spent waiting for GitHub to create the run.
 # Skipped jobs are not evidence of a scan. A scan may report pre-existing
 # findings. The encrypted artifact and public job logs have different access.
 # Decrypt a downloaded artifact locally with gpg; never publish the plaintext.
@@ -19,10 +19,10 @@ concurrency:
 
 jobs:
   security:
-    # Create a draft first, approve its number and exact head, then mark it
-    # ready. Opening or updating a PR alone must not start a model scan.
+    # Updating a PR starts a scan only after its exact new head is approved.
+    # A draft, a fork, or a mismatched PR number or SHA remains ineligible.
     if: >-
-      github.event.action == 'ready_for_review' &&
+      (github.event.action == 'ready_for_review' || github.event.action == 'synchronize') &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       vars.CODEX_SECURITY_ENABLED == 'true' &&
@@ -99,6 +99,7 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.CODEX_SECURITY_API_KEY }}
           CODEX_SECURITY_STATE_DIR: ${{ runner.temp }}/codex-security-state
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set +e
           "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" scan . \
@@ -110,6 +111,40 @@ jobs:
             2> "$RUNNER_TEMP/codex-security-evidence/scan.stderr.log"
           scan_status=$?
           printf 'scan_exit_status=%s\n' "$scan_status" >> "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
+          if [ "$scan_status" -eq 0 ]; then
+            # A successful process is not enough: require usable native output
+            # tied to the approved revision and the selected application path.
+            python3 - "$RUNNER_TEMP/codex-security-evidence/results" "$APPROVED_HEAD" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          results = Path(sys.argv[1])
+          expected_head = sys.argv[2]
+          try:
+              manifest = json.loads((results / "scan-manifest.json").read_text())
+              findings = json.loads((results / "findings.json").read_text())
+              report = results / "report.md"
+              scan = manifest["scan"]
+              if not (
+                  scan["status"] == "completed"
+                  and scan["target"]["revision"] == expected_head
+                  and scan["scope"]["includePaths"] == ["FIELD/codex-security-client-app"]
+                  and scan["scope"].get("runtimeStatus") != "mock"
+                  and isinstance(findings["findings"], list)
+                  and report.is_file() and report.stat().st_size > 0
+              ):
+                  raise ValueError("Evidence did not match the expected scan.")
+          except (OSError, ValueError, KeyError, TypeError):
+              print("Required scan evidence is missing, invalid, or does not match the approved target.")
+              sys.exit(2)
+          PY
+            evidence_status=$?
+            printf 'evidence_validation_status=%s\n' "$evidence_status" >> "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
+            if [ "$evidence_status" -ne 0 ]; then
+              exit 2
+            fi
+          fi
           case "$scan_status" in
             0) echo 'Security scan completed; inspect the encrypted evidence.' ;;
             1) echo 'Security scan reported a policy condition.' ;;
@@ -141,3 +176,22 @@ jobs:
           path: ${{ runner.temp }}/codex-security-evidence.tar.gz.gpg
           if-no-files-found: error
           retention-days: 7
+
+  qualification:
+    # A skipped scan must not look like a successful security review for the
+    # approved PR, including when its head or activation controls do not match.
+    if: >-
+      always() &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.APPROVED_PR_NUMBER == format('{0}', github.event.pull_request.number)
+    needs: security
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require a completed security scan
+        env:
+          SECURITY_RESULT: ${{ needs.security.result }}
+        run: |
+          if [ "$SECURITY_RESULT" != success ]; then
+            echo "The approved pull request does not have a completed security scan."
+            exit 1
+          fi
