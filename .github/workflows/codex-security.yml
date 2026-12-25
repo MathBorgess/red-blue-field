@@ -1,0 +1,197 @@
+name: Codex Security pull-request review
+
+# Operator: set APPROVED_PR_NUMBER and APPROVED_PR_HEAD_SHA to the reviewed PR
+# and commit. Keep CODEX_SECURITY_ENABLED enabled until the matching run reaches
+# a terminal state, including time spent waiting for GitHub to create the run.
+# Skipped jobs are not evidence of a scan. A scan may report pre-existing
+# findings. The encrypted artifact and public job logs have different access.
+# Decrypt a downloaded artifact locally with gpg; never publish the plaintext.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-security-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  security:
+    # Updating a PR starts a scan only after its exact new head is approved.
+    # A draft, a fork, or a mismatched PR number or SHA remains ineligible.
+    if: >-
+      (github.event.action == 'ready_for_review' || github.event.action == 'synchronize') &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.CODEX_SECURITY_ENABLED == 'true' &&
+      vars.APPROVED_PR_NUMBER == format('{0}', github.event.pull_request.number) &&
+      vars.APPROVED_PR_HEAD_SHA == github.event.pull_request.head.sha
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26'
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.14'
+
+      - name: Check evidence encryption is configured
+        env:
+          EVIDENCE_PASSPHRASE: ${{ secrets.CODEX_SECURITY_EVIDENCE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          command -v gpg >/dev/null
+          test -n "$EVIDENCE_PASSPHRASE"
+
+      - name: Install Security CLI before checkout
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/codex-security" \
+            @openai/codex-security@latest --registry https://registry.npmjs.org \
+            --ignore-scripts --no-save --no-audit --no-fund
+          "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" --version
+
+      - name: Verify the Codex sandbox before checkout
+        env:
+          CODEX_CLI: ${{ runner.temp }}/codex-security/node_modules/.bin/codex
+        run: |
+          set -euo pipefail
+          test -x "$CODEX_CLI"
+          "$CODEX_CLI" sandbox true
+
+      - name: Check out the exact approved revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record scan provenance
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test -d FIELD/codex-security-client-app
+          mkdir -p "$RUNNER_TEMP/codex-security-evidence"
+          {
+            printf 'pull_request=%s\n' "$PR_NUMBER"
+            printf 'event_base_sha=%s\n' "$PR_BASE"
+            printf 'merge_base_sha=%s\n' "$(git merge-base "$PR_BASE" "$PR_HEAD")"
+            printf 'reviewed_head_sha=%s\n' "$PR_HEAD"
+            printf 'target=FIELD/codex-security-client-app\n'
+            printf 'scope=selected path; not a full repository scan\n'
+            printf 'mode=standard\nmodel=gpt-6-sol\naccess_program=standard\n'
+            printf 'cli_version='
+            "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" --version
+          } > "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
+
+      - name: Scan the approved application path
+        timeout-minutes: 15
+        env:
+          OPENAI_API_KEY: ${{ secrets.CODEX_SECURITY_API_KEY }}
+          CODEX_SECURITY_STATE_DIR: ${{ runner.temp }}/codex-security-state
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          "$RUNNER_TEMP/codex-security/node_modules/.bin/codex-security" scan . \
+            --path FIELD/codex-security-client-app \
+            --auth api-key --model gpt-6-sol --effort high \
+            --cyber-access-program standard --verbose \
+            --output-dir "$RUNNER_TEMP/codex-security-evidence/results" --json \
+            > "$RUNNER_TEMP/codex-security-evidence/scan.json" \
+            2> "$RUNNER_TEMP/codex-security-evidence/scan.stderr.log"
+          scan_status=$?
+          printf 'scan_exit_status=%s\n' "$scan_status" >> "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
+          if [ "$scan_status" -eq 0 ]; then
+            # A successful process is not enough: require usable native output
+            # tied to the approved revision and the selected application path.
+            python3 - "$RUNNER_TEMP/codex-security-evidence/results" "$APPROVED_HEAD" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          results = Path(sys.argv[1])
+          expected_head = sys.argv[2]
+          try:
+              manifest = json.loads((results / "scan-manifest.json").read_text())
+              findings = json.loads((results / "findings.json").read_text())
+              report = results / "report.md"
+              scan = manifest["scan"]
+              if not (
+                  scan["status"] == "completed"
+                  and scan["target"]["revision"] == expected_head
+                  and scan["scope"]["includePaths"] == ["FIELD/codex-security-client-app"]
+                  and scan["scope"].get("runtimeStatus") != "mock"
+                  and isinstance(findings["findings"], list)
+                  and report.is_file() and report.stat().st_size > 0
+              ):
+                  raise ValueError("Evidence did not match the expected scan.")
+          except (OSError, ValueError, KeyError, TypeError):
+              print("Required scan evidence is missing, invalid, or does not match the approved target.")
+              sys.exit(2)
+          PY
+            evidence_status=$?
+            printf 'evidence_validation_status=%s\n' "$evidence_status" >> "$RUNNER_TEMP/codex-security-evidence/provenance.txt"
+            if [ "$evidence_status" -ne 0 ]; then
+              exit 2
+            fi
+          fi
+          case "$scan_status" in
+            0) echo 'Security scan completed; inspect the encrypted evidence.' ;;
+            1) echo 'Security scan reported a policy condition.' ;;
+            2) echo 'Security scan was incomplete or failed.' ;;
+            *) echo "Security scan returned status $scan_status." ;;
+          esac
+          exit "$scan_status"
+
+      - name: Encrypt evidence before upload
+        if: always()
+        env:
+          EVIDENCE_PASSPHRASE: ${{ secrets.CODEX_SECURITY_EVIDENCE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/codex-security-evidence"
+          test -n "$EVIDENCE_PASSPHRASE"
+          tar -C "$RUNNER_TEMP/codex-security-evidence" -czf "$RUNNER_TEMP/codex-security-evidence.tar.gz" .
+          printf '%s' "$EVIDENCE_PASSPHRASE" | gpg --batch --yes \
+            --pinentry-mode loopback --passphrase-fd 0 --symmetric \
+            --cipher-algo AES256 --s2k-digest-algo SHA256 --s2k-mode 3 \
+            --s2k-count 65011712 --output "$RUNNER_TEMP/codex-security-evidence.tar.gz.gpg" \
+            "$RUNNER_TEMP/codex-security-evidence.tar.gz"
+
+      - name: Preserve encrypted scan evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: codex-security-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/codex-security-evidence.tar.gz.gpg
+          if-no-files-found: error
+          retention-days: 7
+
+  qualification:
+    # A skipped scan must not look like a successful security review for the
+    # approved PR, including when its head or activation controls do not match.
+    if: >-
+      always() &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.APPROVED_PR_NUMBER == format('{0}', github.event.pull_request.number)
+    needs: security
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require a completed security scan
+        env:
+          SECURITY_RESULT: ${{ needs.security.result }}
+        run: |
+          if [ "$SECURITY_RESULT" != success ]; then
+            echo "The approved pull request does not have a completed security scan."
+            exit 1
+          fi
